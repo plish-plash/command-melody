@@ -14,6 +14,7 @@ fastrand = "2.3"
 
 serde = { version = "1.0", features = ["derive"] }
 ron = "0.12"
+midly = { version = "0.5", default-features = false, features = ["std", "alloc"] }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "*", features = ["dx12"] }

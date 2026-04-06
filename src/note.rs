@@ -1,11 +1,13 @@
 use std::{ops::Range, str::FromStr};
 
+use midly::num::u7;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     enum_combo_box,
     gui::*,
-    song::{Instrument, InstrumentNotes, InstrumentTrait, SongConfig},
+    instrument::{Instrument, InstrumentNotes},
+    song::SongConfig,
     trait_enum,
 };
 
@@ -62,6 +64,12 @@ impl FromStr for MidiNote {
             _ => return Err("invalid note name"),
         };
         Ok(MidiNote(((octave * 12) + note) as u32))
+    }
+}
+impl TryFrom<MidiNote> for u7 {
+    type Error = ();
+    fn try_from(value: MidiNote) -> Result<Self, Self::Error> {
+        u7::try_from(value.0.try_into().map_err(|_| ())?).ok_or(())
     }
 }
 
@@ -154,7 +162,8 @@ impl EditField for ScaleChord {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(transparent)]
 pub struct Note(i32);
 
 impl From<i32> for Note {
@@ -165,6 +174,16 @@ impl From<i32> for Note {
 impl From<Note> for i32 {
     fn from(value: Note) -> Self {
         value.0
+    }
+}
+impl std::fmt::Debug for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl EditField for Note {
+    fn field_value(&mut self, ui: &mut egui::Ui) {
+        field_value_drag(ui, &mut self.0);
     }
 }
 
@@ -178,6 +197,18 @@ impl NoteRange {
             Note(self.0.start)
         } else {
             Note(fastrand::i32(self.0.clone()))
+        }
+    }
+    #[allow(unused)]
+    pub fn clamp(&self, value: i32) -> i32 {
+        value.clamp(self.0.start, self.0.end)
+    }
+    pub fn wrap(&self, value: i32) -> i32 {
+        let range = self.0.end - self.0.start;
+        if range > 0 {
+            self.0.start + ((value - self.0.start) % range)
+        } else {
+            self.0.start
         }
     }
 }
@@ -204,25 +235,32 @@ pub enum NoteMode {
     Chord,
 }
 
-impl NoteMode {
-    pub fn to_midi(self, info: &SongConfig, note: Note) -> MidiNote {
-        match self {
-            NoteMode::Semitone => MidiNote((info.scale().root + note.0) as u32),
-            NoteMode::Scale => info.scale().to_midi(note.0),
-            NoteMode::Chord => info.current_chord().to_midi(info.scale(), note.0),
-        }
+#[derive(Serialize, Deserialize, Default)]
+pub struct NoteContext {
+    mode: NoteMode,
+    octave: i32,
+}
+
+impl NoteContext {
+    pub fn resolve(&self, config: &SongConfig, note: Note) -> MidiNote {
+        let midi_note = match self.mode {
+            NoteMode::Semitone => MidiNote((config.scale().root + note.0) as u32),
+            NoteMode::Scale => config.scale().to_midi(note.0),
+            NoteMode::Chord => config.current_chord().to_midi(config.scale(), note.0),
+        };
+        midi_note.add_octave(self.octave)
     }
 }
 
 pub trait NoteSendTrait {
-    fn send_notes(&mut self, info: &SongConfig, instruments: &mut [Instrument], notes: &mut InstrumentNotes);
+    fn send_notes(&mut self, config: &SongConfig, instruments: &mut [Instrument], notes: &mut InstrumentNotes);
 }
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct NoSend;
 
 impl NoteSendTrait for NoSend {
-    fn send_notes(&mut self, _info: &SongConfig, _instruments: &mut [Instrument], _notes: &mut InstrumentNotes) {}
+    fn send_notes(&mut self, _config: &SongConfig, _instruments: &mut [Instrument], _notes: &mut InstrumentNotes) {}
 }
 impl EditUi for NoSend {
     fn edit_ui(&mut self, _ui: &mut egui::Ui, _indent: usize) {}
@@ -231,14 +269,13 @@ impl EditUi for NoSend {
 #[derive(Serialize, Deserialize, Default)]
 pub struct InstrumentSend {
     instrument: String,
-    #[serde(default)]
-    mode: NoteMode,
+    context: NoteContext,
 }
 
 impl NoteSendTrait for InstrumentSend {
-    fn send_notes(&mut self, info: &SongConfig, instruments: &mut [Instrument], notes: &mut InstrumentNotes) {
-        if let Some(instrument) = instruments.iter_mut().find(|inst| inst.name() == self.instrument) {
-            instrument.step(info, notes, self.mode);
+    fn send_notes(&mut self, config: &SongConfig, instruments: &mut [Instrument], notes: &mut InstrumentNotes) {
+        if let Some(index) = instruments.iter_mut().position(|inst| inst.name() == self.instrument) {
+            instruments[index].step_and_export(config, notes, &self.context, index);
         }
     }
 }
@@ -248,7 +285,10 @@ impl EditUi for InstrumentSend {
             field_value_text(ui, &mut self.instrument)
         });
         edit_field_custom(ui, indent, "Note Mode", |ui| {
-            enum_combo_box!(ui, self.mode, NoteMode, Semitone, Scale, Chord)
+            enum_combo_box!(ui, self.context.mode, NoteMode, Semitone, Scale, Chord)
+        });
+        edit_field_custom(ui, indent, "Octave", |ui| {
+            field_value_drag(ui, &mut self.context.octave)
         });
     }
 }

@@ -2,9 +2,9 @@
 
 mod generator;
 mod gui;
+mod instrument;
 mod note;
 mod song;
-mod synthesizer;
 
 use std::{
     fs::File,
@@ -76,7 +76,7 @@ macro_rules! trait_enum {
 enum Tab {
     Config,
     Instrument(usize),
-    Part(usize),
+    Generator(usize),
 }
 
 struct TabViewer {
@@ -92,7 +92,7 @@ impl egui_dock::TabViewer for TabViewer {
         match tab {
             Tab::Config => "Config".into(),
             Tab::Instrument(index) => song.instruments[*index].name().into(),
-            Tab::Part(index) => song.parts[*index].name().into(),
+            Tab::Generator(index) => song.generators[*index].name().into(),
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
@@ -100,7 +100,7 @@ impl egui_dock::TabViewer for TabViewer {
         match tab {
             Tab::Config => App::config_ui(ui, &mut song),
             Tab::Instrument(index) => App::instrument_ui(ui, &mut song, *index),
-            Tab::Part(index) => App::part_ui(ui, &mut song, *index),
+            Tab::Generator(index) => App::generator_ui(ui, &mut song, *index),
         }
     }
     fn add_popup(&mut self, ui: &mut egui::Ui, _surface: egui_dock::SurfaceIndex, _node: egui_dock::NodeIndex) {
@@ -110,10 +110,10 @@ impl egui_dock::TabViewer for TabViewer {
             let index = song.add_instrument();
             self.add_tabs.push(Tab::Instrument(index));
         }
-        if ui.add(button("Part")).clicked() {
+        if ui.add(button("Generator")).clicked() {
             let mut song = self.song.lock().unwrap();
-            let index = song.add_part();
-            self.add_tabs.push(Tab::Part(index));
+            let index = song.add_generator();
+            self.add_tabs.push(Tab::Generator(index));
         }
     }
     fn on_close(&mut self, tab: &mut Self::Tab) -> egui_dock::tab_viewer::OnCloseResponse {
@@ -145,8 +145,8 @@ impl App {
             for index in 0..song.instruments.len() {
                 tabs.push(Tab::Instrument(index));
             }
-            for index in 0..song.parts.len() {
-                tabs.push(Tab::Part(index));
+            for index in 0..song.generators.len() {
+                tabs.push(Tab::Generator(index));
             }
         }
         App {
@@ -164,6 +164,20 @@ impl App {
             if ui.button("Restart").clicked() {
                 song.reset();
             }
+            if ui
+                .add(egui::Button::new("Loop").selected(song.config.looping))
+                .clicked()
+            {
+                song.config.looping = !song.config.looping;
+            }
+            ui.separator();
+            if ui.button("Export MIDI").clicked() {
+                const PATH: &str = "export.mid";
+                let smf = song.export();
+                if let Err(error) = smf.save(PATH) {
+                    eprintln!("Error writing {}: {}", PATH, error);
+                }
+            }
         });
         ui.separator();
         gui::field_grid().show(ui, |ui| {
@@ -175,16 +189,57 @@ impl App {
             song.instruments[index].edit_ui(ui, 0);
         });
     }
-    fn part_ui(ui: &mut egui::Ui, song: &mut Song, index: usize) {
+    fn generator_ui(ui: &mut egui::Ui, song: &mut Song, index: usize) {
+        let generator = &mut song.generators[index];
+        generator.current_notes_ui(ui);
+        ui.separator();
         gui::field_grid().show(ui, |ui| {
-            song.parts[index].edit_ui(ui, 0);
+            generator.edit_ui(ui, 0);
         });
     }
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for tab in self.viewer.add_tabs.drain(..) {
-            self.tree.push_to_first_leaf(tab);
+        for add_tab in self.viewer.add_tabs.drain(..) {
+            self.tree.push_to_first_leaf(add_tab);
+        }
+        if !self.viewer.remove_tabs.is_empty() {
+            let mut song = self.viewer.song.lock().unwrap();
+            for remove_tab in self.viewer.remove_tabs.drain(..) {
+                let mut update_index = None;
+                match remove_tab {
+                    Tab::Config => {}
+                    Tab::Instrument(index) => {
+                        song.instruments.swap_remove(index);
+                        if index < song.instruments.len() {
+                            update_index = Some((song.instruments.len(), index));
+                        }
+                    }
+                    Tab::Generator(index) => {
+                        song.generators.swap_remove(index);
+                        if index < song.generators.len() {
+                            update_index = Some((song.generators.len(), index));
+                        }
+                    }
+                }
+                if let Some((old_index, new_index)) = update_index {
+                    for (_, tab) in self.tree.iter_all_tabs_mut() {
+                        match tab {
+                            Tab::Config => {}
+                            Tab::Instrument(index) => {
+                                if matches!(remove_tab, Tab::Instrument(_)) && *index == old_index {
+                                    *index = new_index;
+                                }
+                            }
+                            Tab::Generator(index) => {
+                                if matches!(remove_tab, Tab::Generator(_)) && *index == old_index {
+                                    *index = new_index;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         egui_dock::DockArea::new(&mut self.tree)
             .show_add_popup(true)

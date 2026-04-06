@@ -4,8 +4,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     gui::*,
-    note::NoteMode,
-    song::{InstrumentNotes, InstrumentTrait, SongConfig, sample_rate},
+    instrument::{InstrumentNotes, InstrumentTrait},
+    note::NoteContext,
+    song::{SongConfig, sample_rate},
 };
 
 struct Sample(Vec<f32>);
@@ -101,7 +102,7 @@ impl<'de> Deserialize<'de> for SamplePlayer {
     }
 }
 impl InstrumentTrait for SamplePlayer {
-    fn step(&mut self, _info: &SongConfig, notes: &mut InstrumentNotes, _note_mode: NoteMode) {
+    fn step(&mut self, _config: &SongConfig, notes: &mut InstrumentNotes, _note_context: &NoteContext) {
         for note in notes.note_on_events.drain(..) {
             let note: i32 = note.into();
             if note >= 0 && note < self.samples.len() as i32 {

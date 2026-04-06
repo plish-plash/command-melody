@@ -29,6 +29,11 @@ impl EditField for f32 {
         field_value_slider(ui, self, 0.0..=1.0);
     }
 }
+impl EditField for String {
+    fn field_value(&mut self, ui: &mut egui::Ui) {
+        field_value_text(ui, self);
+    }
+}
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(from = "String", into = "String")]
@@ -112,15 +117,21 @@ pub fn edit_field_vec<T: EditField + Default>(ui: &mut egui::Ui, indent: usize, 
     }
 }
 
+pub fn field_value_checkbox(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
+    ui.add(egui::Checkbox::without_text(value))
+}
+pub fn field_value_drag<T: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut T) -> egui::Response {
+    ui.add(egui::DragValue::new(value).speed(0.1))
+}
+pub fn field_value_drag_binary<T: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut T) -> egui::Response {
+    ui.add(egui::DragValue::new(value).binary(1, true).speed(0.1))
+}
 pub fn field_value_slider<T: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     value: &mut T,
     range: RangeInclusive<T>,
 ) -> egui::Response {
     ui.add(egui::Slider::new(value, range))
-}
-pub fn field_value_drag<T: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut T) -> egui::Response {
-    ui.add(egui::DragValue::new(value).speed(0.1))
 }
 pub fn field_value_text(ui: &mut egui::Ui, value: &mut String) -> egui::Response {
     ui.add(egui::TextEdit::singleline(value))

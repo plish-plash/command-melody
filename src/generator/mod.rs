@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use self::rhythm::{Rhythm, RhythmTrait};
 use crate::{
     gui::*,
+    instrument::InstrumentNotes,
     note::{Note, NoteRange},
-    song::InstrumentNotes,
     trait_enum,
 };
 
@@ -19,8 +19,6 @@ pub trait GeneratorTrait: Send {
 pub struct Chord {
     count: usize,
     rhythm: Rhythm,
-    #[serde(skip)]
-    current_notes: Vec<Note>,
 }
 
 impl Default for Chord {
@@ -28,7 +26,6 @@ impl Default for Chord {
         Chord {
             count: 3,
             rhythm: Default::default(),
-            current_notes: Vec::new(),
         }
     }
 }
@@ -40,13 +37,10 @@ impl GeneratorTrait for Chord {
         if !self.rhythm.next() {
             return;
         }
-        for note in self.current_notes.drain(..) {
-            notes.note_off(note);
-        }
+        notes.all_off();
         for note in 0..self.count {
             let note = Note::from(note as i32);
             notes.note_on(note);
-            self.current_notes.push(note);
         }
     }
 }
@@ -61,8 +55,6 @@ impl EditUi for Chord {
 pub struct Random {
     range: NoteRange,
     rhythm: Rhythm,
-    #[serde(skip)]
-    current_note: Option<Note>,
 }
 
 impl Default for Random {
@@ -70,7 +62,6 @@ impl Default for Random {
         Self {
             range: (0..4).into(),
             rhythm: Rhythm::always(),
-            current_note: None,
         }
     }
 }
@@ -82,12 +73,8 @@ impl GeneratorTrait for Random {
         if !self.rhythm.next() {
             return;
         }
-        if let Some(note) = self.current_note {
-            notes.note_off(note);
-        }
-        let note = self.range.random_note();
-        notes.note_on(note);
-        self.current_note = Some(note);
+        notes.all_off();
+        notes.note_on(self.range.random_note());
     }
 }
 impl EditUi for Random {
@@ -97,16 +84,69 @@ impl EditUi for Random {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Sequence {
+    start: i32,
+    multiply: i32,
+    add: i32,
+    wrap: NoteRange,
+    rhythm: Rhythm,
+    #[serde(skip)]
+    value: Option<i32>,
+}
+
+impl Default for Sequence {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            multiply: 2,
+            add: 1,
+            wrap: (0..7).into(),
+            rhythm: Rhythm::always(),
+            value: None,
+        }
+    }
+}
+impl GeneratorTrait for Sequence {
+    fn reset(&mut self) {
+        self.rhythm.reset();
+        self.value = None;
+    }
+    fn next(&mut self, notes: &mut InstrumentNotes) {
+        if !self.rhythm.next() {
+            return;
+        }
+        let value = if let Some(value) = self.value {
+            (value * self.multiply) + self.add
+        } else {
+            self.start
+        };
+        let value = self.wrap.wrap(value);
+        self.value = Some(value);
+        notes.all_off();
+        notes.note_on(value.into());
+    }
+}
+impl EditUi for Sequence {
+    fn edit_ui(&mut self, ui: &mut egui::Ui, indent: usize) {
+        edit_field_custom(ui, indent, "Start", |ui| field_value_drag(ui, &mut self.start));
+        edit_field_custom(ui, indent, "Multiply", |ui| field_value_drag(ui, &mut self.multiply));
+        edit_field_custom(ui, indent, "Add", |ui| field_value_drag(ui, &mut self.add));
+        edit_field(ui, indent, "Wrap", &mut self.wrap);
+        edit_field(ui, indent, "Rhythm", &mut self.rhythm);
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct NoteRhythm {
-    note: i32,
+    note: Note,
     rhythm: Rhythm,
 }
 
 impl EditField for NoteRhythm {
     fn field_value(&mut self, _ui: &mut egui::Ui) {}
     fn field_children(&mut self, ui: &mut egui::Ui, indent: usize) {
-        edit_field_custom(ui, indent, "Note", |ui| field_value_drag(ui, &mut self.note));
+        edit_field(ui, indent, "Note", &mut self.note);
         edit_field(ui, indent, "Rhythm", &mut self.rhythm);
     }
 }
@@ -114,8 +154,6 @@ impl EditField for NoteRhythm {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Select {
     notes: Vec<NoteRhythm>,
-    #[serde(skip)]
-    current_note: Option<Note>,
 }
 
 impl GeneratorTrait for Select {
@@ -133,12 +171,8 @@ impl GeneratorTrait for Select {
             }
         }
         if let Some(next_note) = next_note {
-            if let Some(note) = self.current_note {
-                notes.note_off(note);
-            }
-            let note = Note::from(next_note);
-            notes.note_on(note);
-            self.current_note = Some(note);
+            notes.all_off();
+            notes.note_on(next_note);
         }
     }
 }
@@ -148,7 +182,7 @@ impl EditUi for Select {
     }
 }
 
-trait_enum!(Generator -> dyn GeneratorTrait, Chord, Random, Select);
+trait_enum!(Generator -> dyn GeneratorTrait, Chord, Random, Sequence, Select);
 
 impl Default for Generator {
     fn default() -> Self {
@@ -159,7 +193,6 @@ impl EditField for Generator {
     fn field_value(&mut self, ui: &mut egui::Ui) {
         self.enum_value_combo_box(ui);
     }
-    // fn field_indicator(&mut self, _ui: &mut egui::Ui) {}
     fn field_children(&mut self, ui: &mut egui::Ui, indent: usize) {
         self.enum_children(ui, indent);
     }

@@ -1,5 +1,5 @@
 use std::{
-    ops::Deref,
+    cell::RefCell,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -10,6 +10,7 @@ use cpal::{
     FromSample, SizedSample, Stream,
     traits::{DeviceTrait, StreamTrait},
 };
+use midly::Smf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -18,8 +19,8 @@ use crate::{
         rhythm::{Rhythm, RhythmSkipFirst, RhythmTrait},
     },
     gui::*,
+    instrument::{ExportContext, Instrument, InstrumentNotes, InstrumentTrait},
     note::*,
-    synthesizer::{VoiceSynthesizer, VoiceSynthesizerTrait, sample::SamplePlayer},
     trait_enum,
 };
 
@@ -36,9 +37,30 @@ pub(crate) fn set_sample_rate(sample_rate: u32) {
 }
 pub fn play_button(ui: &mut egui::Ui) {
     let playing = PLAYING.load(Ordering::Relaxed);
-    let text = if playing { "Pause" } else { "Play" };
-    if ui.button(text).clicked() {
+    if ui.add(egui::Button::new("Play").selected(playing)).clicked() {
         PLAYING.store(!playing, Ordering::Relaxed);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SongPart {
+    name: String,
+    length: usize,
+}
+
+impl Default for SongPart {
+    fn default() -> Self {
+        SongPart {
+            name: String::new(),
+            length: 1,
+        }
+    }
+}
+impl EditField for SongPart {
+    fn field_value(&mut self, _ui: &mut egui::Ui) {}
+    fn field_children(&mut self, ui: &mut egui::Ui, indent: usize) {
+        edit_field_custom(ui, indent, "Name", |ui| field_value_text(ui, &mut self.name));
+        edit_field_custom(ui, indent, "Length", |ui| field_value_drag(ui, &mut self.length));
     }
 }
 
@@ -48,31 +70,67 @@ pub struct SongConfig {
     scale: NoteScale,
     chords: Vec<ScaleChord>,
     chord_rhythm: RhythmSkipFirst,
+    song_parts: Vec<SongPart>,
+    pub looping: bool,
     #[serde(skip)]
     chord_index: usize,
+    #[serde(skip)]
+    part_counter: usize,
+    #[serde(skip)]
+    part_index: usize,
+    #[serde(skip)]
+    pub export_context: RefCell<Option<ExportContext>>,
+    #[serde(skip)]
+    export_finished: bool,
 }
 
 impl Default for SongConfig {
     fn default() -> Self {
         let chord_rhythm = Rhythm::divide(16).into();
         SongConfig {
-            step_time: 0.5 / 4.0,
+            step_time: 0.5 / (Self::STEPS_PER_BEAT as f32),
             scale: Default::default(),
             chords: vec![Default::default()],
             chord_rhythm,
+            song_parts: Vec::new(),
+            looping: false,
             chord_index: 0,
+            part_counter: 0,
+            part_index: 0,
+            export_context: RefCell::new(None),
+            export_finished: false,
         }
     }
 }
 impl SongConfig {
+    const STEPS_PER_BEAT: u32 = 4;
     fn reset(&mut self) {
         self.chord_rhythm.reset();
         self.chord_index = 0;
+        self.part_index = 0;
     }
     fn step(&mut self) {
+        let mut is_exporting = false;
+        if let Some(export_context) = self.export_context.borrow_mut().as_mut() {
+            is_exporting = true;
+            export_context.step();
+        }
         if self.chord_rhythm.next() {
             self.chord_index += 1;
-            self.chord_index %= self.chords.len();
+            if self.chord_index >= self.chords.len() {
+                self.chord_index = 0;
+                self.part_counter += 1;
+                while self.part_counter >= self.current_part().map(|part| part.length).unwrap_or(1) {
+                    self.part_counter = 0;
+                    self.part_index += 1;
+                }
+                if self.part_index >= self.song_parts.len() {
+                    self.export_finished = true;
+                    if !is_exporting && self.looping {
+                        self.part_index = 0;
+                    }
+                }
+            }
         }
     }
     pub fn scale(&self) -> &NoteScale {
@@ -81,6 +139,9 @@ impl SongConfig {
     pub fn current_chord(&self) -> &ScaleChord {
         &self.chords[self.chord_index]
     }
+    pub fn current_part(&self) -> Option<&SongPart> {
+        self.song_parts.get(self.part_index)
+    }
 }
 impl EditUi for SongConfig {
     fn edit_ui(&mut self, ui: &mut egui::Ui, indent: usize) {
@@ -88,162 +149,83 @@ impl EditUi for SongConfig {
         edit_field(ui, indent, "Scale", &mut self.scale);
         edit_field_vec(ui, indent, "Chords", &mut self.chords);
         edit_field(ui, indent, "Chord Rhythm", &mut self.chord_rhythm);
+        edit_field_vec(ui, indent, "Parts", &mut self.song_parts);
     }
 }
 
-#[derive(Default)]
-pub struct InstrumentNotes {
-    pub(crate) note_on_events: Vec<Note>,
-    pub(crate) note_off_events: Vec<Note>,
+pub trait ActiveDurationTrait {
+    fn is_active(&self, config: &SongConfig) -> bool;
 }
 
-impl InstrumentNotes {
-    pub fn note_on(&mut self, note: Note) {
-        self.note_on_events.push(note);
-    }
-    pub fn note_off(&mut self, note: Note) {
-        self.note_off_events.push(note);
-    }
-    fn clear(&mut self) {
-        self.note_on_events.clear();
-        self.note_off_events.clear();
+#[derive(Serialize, Deserialize, Default)]
+pub struct Always;
+
+impl ActiveDurationTrait for Always {
+    fn is_active(&self, _config: &SongConfig) -> bool {
+        true
     }
 }
-
-pub trait InstrumentTrait {
-    fn step(&mut self, info: &SongConfig, notes: &mut InstrumentNotes, note_mode: NoteMode);
-    fn sample(&mut self, sample_time: f32) -> f32;
+impl EditUi for Always {
+    fn edit_ui(&mut self, _ui: &mut egui::Ui, _indent: usize) {}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InstrumentVoiceState {
-    Standby,
-    NoteOn(Note),
-    NoteOff,
-}
+#[derive(Serialize, Deserialize, Default)]
+pub struct DuringSong;
 
-struct InstrumentVoice {
-    state: InstrumentVoiceState,
-    frequency: f32,
-    phase: f32,
-    time_on: f32,
-    time_off: f32,
-}
-
-impl InstrumentVoice {
-    const fn new() -> Self {
-        InstrumentVoice {
-            state: InstrumentVoiceState::Standby,
-            frequency: 0.0,
-            phase: 0.0,
-            time_on: 0.0,
-            time_off: 0.0,
-        }
-    }
-    fn is_standby(&self) -> bool {
-        self.state == InstrumentVoiceState::Standby
-    }
-    fn is_playing(&self, note: Note) -> bool {
-        self.state == InstrumentVoiceState::NoteOn(note)
-    }
-    fn note_on(&mut self, note: Note, frequency: f32, restart: bool) {
-        self.state = InstrumentVoiceState::NoteOn(note);
-        self.frequency = frequency;
-        if !restart {
-            self.phase = 0.0;
-        }
-        self.time_on = 0.0;
-        self.time_off = 0.0;
-    }
-    fn note_off(&mut self) {
-        self.state = InstrumentVoiceState::NoteOff;
-    }
-    fn sample(&mut self, synth: &dyn VoiceSynthesizerTrait, sample_time: f32) -> f32 {
-        if self.is_standby() {
-            return 0.0;
-        }
-        let sample = synth.sample(self.phase, self.time_on, self.time_off);
-        match self.state {
-            InstrumentVoiceState::Standby => (),
-            InstrumentVoiceState::NoteOn(_) => self.time_on += sample_time,
-            InstrumentVoiceState::NoteOff => {
-                self.time_off += sample_time;
-                if !synth.is_tail(self.time_on, self.time_off) {
-                    self.state = InstrumentVoiceState::Standby;
-                }
-            }
-        }
-        self.phase += self.frequency * sample_time;
-        self.phase = self.phase.fract();
-        sample
+impl ActiveDurationTrait for DuringSong {
+    fn is_active(&self, config: &SongConfig) -> bool {
+        config.current_part().is_some()
     }
 }
+impl EditUi for DuringSong {
+    fn edit_ui(&mut self, _ui: &mut egui::Ui, _indent: usize) {}
+}
 
-struct InstrumentVoices([InstrumentVoice; 8]);
+#[derive(Serialize, Deserialize)]
+pub struct DuringChord(usize);
 
-impl Default for InstrumentVoices {
+impl Default for DuringChord {
     fn default() -> Self {
-        InstrumentVoices([const { InstrumentVoice::new() }; 8])
+        DuringChord(1)
+    }
+}
+impl ActiveDurationTrait for DuringChord {
+    fn is_active(&self, config: &SongConfig) -> bool {
+        config.chord_index + 1 == self.0
+    }
+}
+impl EditUi for DuringChord {
+    fn edit_ui(&mut self, ui: &mut egui::Ui, indent: usize) {
+        edit_field_custom(ui, indent, "Chord", |ui| field_value_drag(ui, &mut self.0));
+        if self.0 < 1 {
+            self.0 = 1;
+        }
     }
 }
 
 #[derive(Serialize, Deserialize, Default)]
-pub struct PolyInstrument {
-    synth: VoiceSynthesizer,
-    #[serde(skip)]
-    voices: InstrumentVoices,
-}
+pub struct DuringPart(String);
 
-impl InstrumentTrait for PolyInstrument {
-    fn step(&mut self, info: &SongConfig, notes: &mut InstrumentNotes, note_mode: NoteMode) {
-        for note in notes.note_off_events.drain(..) {
-            for voice in self.voices.0.iter_mut() {
-                if voice.is_playing(note) {
-                    voice.note_off();
-                    break;
-                }
-            }
-        }
-        for note in notes.note_on_events.drain(..) {
-            let mut standby_index = None;
-            for (index, voice) in self.voices.0.iter_mut().enumerate() {
-                if voice.is_playing(note) {
-                    let frequency = note_mode.to_midi(info, note).frequency();
-                    voice.note_on(note, frequency, true);
-                    standby_index = None;
-                    break;
-                } else if voice.is_standby() && standby_index.is_none() {
-                    standby_index = Some(index);
-                }
-            }
-            if let Some(index) = standby_index {
-                let frequency = note_mode.to_midi(info, note).frequency();
-                self.voices.0[index].note_on(note, frequency, false);
-            }
-        }
-    }
-    fn sample(&mut self, sample_time: f32) -> f32 {
-        let mut sample = 0.0;
-        for voice in self.voices.0.iter_mut() {
-            sample += voice.sample(self.synth.deref(), sample_time);
-        }
-        sample
+impl ActiveDurationTrait for DuringPart {
+    fn is_active(&self, config: &SongConfig) -> bool {
+        let current_part = config.current_part().map_or("", |part| &part.name);
+        self.0.split(',').any(|s| s.trim() == current_part)
     }
 }
-impl EditUi for PolyInstrument {
+impl EditUi for DuringPart {
     fn edit_ui(&mut self, ui: &mut egui::Ui, indent: usize) {
-        edit_field(ui, indent, "Synth", &mut self.synth);
+        edit_field_custom(ui, indent, "Part", |ui| field_value_text(ui, &mut self.0));
     }
 }
 
-trait_enum!(InstrumentEnum -> dyn InstrumentTrait, SamplePlayer, PolyInstrument);
+trait_enum!(ActiveDuration -> dyn ActiveDurationTrait, Always, DuringSong, DuringChord, DuringPart);
 
-impl Default for InstrumentEnum {
+impl Default for ActiveDuration {
     fn default() -> Self {
-        InstrumentEnum::PolyInstrument(Default::default())
+        ActiveDuration::Always(Always)
     }
 }
-impl EditField for InstrumentEnum {
+impl EditField for ActiveDuration {
     fn field_value(&mut self, ui: &mut egui::Ui) {
         self.enum_value_combo_box(ui);
     }
@@ -253,52 +235,45 @@ impl EditField for InstrumentEnum {
 }
 
 #[derive(Serialize, Deserialize, Default)]
-pub struct Instrument {
+pub struct NoteGenerator {
+    mute: bool,
     name: StringField,
-    inner: InstrumentEnum,
-}
-impl Instrument {
-    pub fn name(&self) -> &str {
-        self.name.value()
-    }
-}
-impl InstrumentTrait for Instrument {
-    fn step(&mut self, info: &SongConfig, notes: &mut InstrumentNotes, note_mode: NoteMode) {
-        self.inner.step(info, notes, note_mode);
-    }
-    fn sample(&mut self, sample_time: f32) -> f32 {
-        self.inner.sample(sample_time)
-    }
-}
-impl EditUi for Instrument {
-    fn edit_ui(&mut self, ui: &mut egui::Ui, indent: usize) {
-        edit_field(ui, indent, "Name", &mut self.name);
-        edit_field(ui, indent, "Instrument", &mut self.inner);
-    }
-}
-
-#[derive(Serialize, Deserialize, Default)]
-pub struct SongPart {
-    name: StringField,
+    active: ActiveDuration,
     generator: Generator,
     send: NoteSend,
     #[serde(skip)]
     notes: InstrumentNotes,
 }
 
-impl SongPart {
+impl NoteGenerator {
     pub fn name(&self) -> &str {
         self.name.value()
     }
-    fn step(&mut self, info: &SongConfig, instruments: &mut [Instrument]) {
-        self.notes.clear();
-        self.generator.next(&mut self.notes);
-        self.send.send_notes(info, instruments, &mut self.notes);
+    pub fn current_notes_ui(&mut self, ui: &mut egui::Ui) {
+        if ui.add(egui::Button::new("Mute").selected(self.mute)).clicked() {
+            self.mute = !self.mute;
+        }
+        ui.label(self.notes.to_string());
+    }
+    fn all_notes_off(&mut self, config: &SongConfig, instruments: &mut [Instrument]) {
+        if self.notes.all_off() {
+            self.send.send_notes(config, instruments, &mut self.notes);
+        }
+    }
+    fn step(&mut self, config: &SongConfig, instruments: &mut [Instrument]) {
+        self.notes.clear_events();
+        if self.mute || !self.active.is_active(config) {
+            self.all_notes_off(config, instruments);
+        } else {
+            self.generator.next(&mut self.notes);
+            self.send.send_notes(config, instruments, &mut self.notes);
+        }
     }
 }
-impl EditUi for SongPart {
+impl EditUi for NoteGenerator {
     fn edit_ui(&mut self, ui: &mut egui::Ui, indent: usize) {
         edit_field(ui, indent, "Name", &mut self.name);
+        edit_field(ui, indent, "Active", &mut self.active);
         edit_field(ui, indent, "Generator", &mut self.generator);
         edit_field(ui, indent, "Send", &mut self.send);
     }
@@ -308,7 +283,7 @@ impl EditUi for SongPart {
 pub struct Song {
     pub config: SongConfig,
     pub instruments: Vec<Instrument>,
-    pub parts: Vec<SongPart>,
+    pub generators: Vec<NoteGenerator>,
     #[serde(skip)]
     step_elapsed: f32,
 }
@@ -316,24 +291,58 @@ pub struct Song {
 impl Song {
     pub fn add_instrument(&mut self) -> usize {
         let index = self.instruments.len();
-        self.instruments.push(Instrument {
-            name: format!("Inst{}", index + 1).into(),
-            ..Default::default()
-        });
+        self.instruments
+            .push(Instrument::with_name(format!("Inst{}", index + 1)));
         index
     }
-    pub fn add_part(&mut self) -> usize {
-        let index = self.parts.len();
-        self.parts.push(SongPart {
+    pub fn add_generator(&mut self) -> usize {
+        let index = self.generators.len();
+        self.generators.push(NoteGenerator {
             name: format!("Part{}", index + 1).into(),
             ..Default::default()
         });
         index
     }
+    fn all_notes_off(&mut self) {
+        for generator in self.generators.iter_mut() {
+            generator.all_notes_off(&self.config, &mut self.instruments);
+        }
+    }
     pub fn reset(&mut self) {
+        self.all_notes_off();
         self.config.reset();
-        for part in self.parts.iter_mut() {
-            part.generator.reset();
+        for generator in self.generators.iter_mut() {
+            generator.generator.reset();
+        }
+    }
+    fn step(&mut self) {
+        self.config.step();
+        for generator in self.generators.iter_mut() {
+            generator.step(&self.config, &mut self.instruments);
+        }
+    }
+    pub fn export(&mut self) -> Smf<'static> {
+        PLAYING.store(false, Ordering::Relaxed);
+        self.reset();
+        *self.config.export_context.borrow_mut() = Some(ExportContext::new(
+            self.config.step_time,
+            SongConfig::STEPS_PER_BEAT,
+            self.instruments.len(),
+        ));
+        self.config.export_finished = false;
+        while !self.config.export_finished {
+            self.step();
+        }
+        self.all_notes_off();
+        let export_context = self.config.export_context.borrow_mut().take().unwrap();
+        let tracks = export_context.finish();
+        let steps_per_beat = (SongConfig::STEPS_PER_BEAT as u16).into();
+        Smf {
+            header: midly::Header {
+                format: midly::Format::Parallel,
+                timing: midly::Timing::Metrical(steps_per_beat),
+            },
+            tracks,
         }
     }
     fn sample(&mut self, sample_time: f32, playing: bool) -> f32 {
@@ -341,11 +350,10 @@ impl Song {
             self.step_elapsed += sample_time;
             if self.step_elapsed >= self.config.step_time {
                 self.step_elapsed -= self.config.step_time;
-                self.config.step();
-                for part in self.parts.iter_mut() {
-                    part.step(&self.config, &mut self.instruments);
-                }
+                self.step();
             }
+        } else {
+            self.all_notes_off();
         }
         let mut sample = 0.0;
         for instrument in self.instruments.iter_mut() {

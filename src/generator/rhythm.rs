@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{gui::*, trait_enum};
+use crate::{enum_combo_box, gui::*, trait_enum};
 
 pub trait RhythmTrait: Send {
     fn reset(&mut self);
@@ -82,6 +82,140 @@ impl EditUi for Divide {
         if self.rotate >= self.divide {
             self.rotate = self.divide - 1;
         }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Euclidean {
+    length: u32,
+    events: u32,
+    rotate: u32,
+    #[serde(skip)]
+    counter: u32,
+}
+
+impl Default for Euclidean {
+    fn default() -> Self {
+        Euclidean {
+            length: 4,
+            events: 1,
+            rotate: 0,
+            counter: 0,
+        }
+    }
+}
+impl RhythmTrait for Euclidean {
+    fn reset(&mut self) {
+        self.counter = 0;
+    }
+    fn next(&mut self) -> bool {
+        let interval = self.length.div_ceil(self.events);
+        let counter = if self.counter >= self.rotate {
+            self.counter - self.rotate
+        } else {
+            self.length + self.counter - self.rotate
+        };
+        let on = counter % interval == 0;
+        self.counter += 1;
+        self.counter %= self.length;
+        on
+    }
+}
+impl EditUi for Euclidean {
+    fn edit_ui(&mut self, ui: &mut egui::Ui, indent: usize) {
+        edit_field_custom(ui, indent, "Length", |ui| field_value_drag(ui, &mut self.length));
+        edit_field_custom(ui, indent, "Events", |ui| field_value_drag(ui, &mut self.events));
+        edit_field_custom(ui, indent, "Rotate", |ui| field_value_drag(ui, &mut self.rotate));
+        if self.length < 1 {
+            self.length = 1;
+        }
+        if self.events > self.length {
+            self.events = self.length;
+        }
+        if self.rotate >= self.length {
+            self.rotate = self.length - 1;
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum BinaryOperation {
+    #[default]
+    Add,
+    Multiply,
+    LShift,
+    RShift,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Binary {
+    bits: u32,
+    msb_first: bool,
+    start: u32,
+    operation: BinaryOperation,
+    operand: u32,
+    #[serde(skip)]
+    value: Option<u32>,
+    #[serde(skip)]
+    current_bit: u32,
+}
+
+impl Default for Binary {
+    fn default() -> Self {
+        Binary {
+            bits: 4,
+            msb_first: true,
+            start: 0b1000,
+            operation: Default::default(),
+            operand: 1,
+            value: None,
+            current_bit: 0,
+        }
+    }
+}
+impl RhythmTrait for Binary {
+    fn reset(&mut self) {
+        self.value = None;
+        self.current_bit = 0;
+    }
+    fn next(&mut self) -> bool {
+        let mut value = self.value.unwrap_or(self.start);
+        let on = if self.msb_first {
+            value & (1 << (self.bits - self.current_bit - 1)) != 0
+        } else {
+            value & (1 << self.current_bit) != 0
+        };
+        self.current_bit += 1;
+        if self.current_bit >= self.bits {
+            self.current_bit = 0;
+            match self.operation {
+                BinaryOperation::Add => value = value.wrapping_add(self.operand),
+                BinaryOperation::Multiply => value = value.wrapping_mul(self.operand),
+                BinaryOperation::LShift => value = value.rotate_left(self.operand),
+                BinaryOperation::RShift => value = value.rotate_right(self.operand),
+            }
+            if self.bits < 32 {
+                value &= (1 << self.bits) - 1;
+            }
+        }
+        self.value = Some(value);
+        on
+    }
+}
+impl EditUi for Binary {
+    fn edit_ui(&mut self, ui: &mut egui::Ui, indent: usize) {
+        edit_field_custom(ui, indent, "Bits", |ui| field_value_drag(ui, &mut self.bits));
+        edit_field_custom(ui, indent, "MSB First", |ui| {
+            field_value_checkbox(ui, &mut self.msb_first)
+        });
+        edit_field_custom(ui, indent, "Start", |ui| field_value_drag_binary(ui, &mut self.start));
+        edit_field_custom(ui, indent, "Operation", |ui| {
+            enum_combo_box!(ui, self.operation, BinaryOperation, Add, Multiply, LShift, RShift)
+        });
+        edit_field_custom(ui, indent, "Operand", |ui| {
+            field_value_drag_binary(ui, &mut self.operand)
+        });
+        self.bits = self.bits.clamp(1, 32);
     }
 }
 
@@ -187,7 +321,7 @@ impl EditUi for Cycle {
     }
 }
 
-trait_enum!(RhythmEnum -> dyn RhythmTrait, Always, Never, Divide, Chance, Chain, Cycle);
+trait_enum!(RhythmEnum -> dyn RhythmTrait, Always, Never, Divide, Euclidean, Binary, Chance, Chain, Cycle);
 
 impl Default for RhythmEnum {
     fn default() -> Self {
